@@ -5,3 +5,9 @@ collage.jpg
 .idea
 /.stagingenv
 *__pycache__*
+
+# local sqlite state + worktrees
+*.db
+*.db-wal
+*.db-shm
+.claude/worktrees/

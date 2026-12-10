@@ -27,6 +27,8 @@ from services.bapbap.BapbapPoll import BapbapPoll
 from services.wiggle.HeroList import Hero, HeroList
 from services.wiggle.Pick import Pick
 from services.wiggle.WigglePoll import WigglePoll
+from services.events.cog import EventsCog
+from util.db import Database
 from util.utils import send_in_chunks
 
 logger = logging.getLogger(__name__)
@@ -931,6 +933,8 @@ async def roll_dice(interaction: discord.Interaction, notation: str):
             embed.description = f"[{rolls_str}] = {total_roll} {modifier_sign} {abs(modifier)}\n**{final_result}**"
 
     await interaction.response.send_message(embed=embed)
+
+bot.add_cog(EventsCog(bot, Database()))
 
 if __name__ == "__main__":
     bot.run(os.getenv('TOKEN'))
