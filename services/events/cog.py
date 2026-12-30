@@ -3,7 +3,6 @@ import logging
 import os
 
 import discord
-from discord import option
 from discord.ext import tasks
 
 from services.events import parse, store
@@ -20,6 +19,7 @@ class EventsCog(discord.Cog):
 
     def __init__(self, bot: discord.Bot, db):
         self.bot = bot
+        parse.parse_timezone(DEFAULT_TIMEZONE)  # fail fast on a bad EVENT_DEFAULT_TZ
         self.service = EventService(bot, db)
         store.migrate(db)
         self._started = False
@@ -40,29 +40,9 @@ class EventsCog(discord.Cog):
         await self.service.tick()
 
     @event.command(name="create", description="Create an event people can RSVP to")
-    @option("channel", discord.TextChannel, description="Where to post it (default: this channel)",
-            required=False, channel_types=[discord.ChannelType.text])
-    @option("repeat", str, description="How often it repeats", choices=["none", "daily", "weekly", "monthly"],
-            default="none")
-    @option("every", int, description="Repeat every N days/weeks/months", default=1, min_value=1, max_value=52)
-    @option("timezone", str, description=f"IANA timezone for the start time (default {DEFAULT_TIMEZONE})",
-            default=DEFAULT_TIMEZONE)
-    @option("reminder", int, description="Minutes before start to remind the thread (0 = none)",
-            default=60, min_value=0, max_value=10080)
-    async def create(self, ctx: discord.ApplicationContext, channel, repeat: str, every: int,
-                     timezone: str, reminder: int):
-        try:
-            timezone = parse.parse_timezone(timezone)
-        except ValueError as err:
-            await ctx.respond(f"❌ {err}", ephemeral=True)
-            return
-        target = channel or ctx.channel
-        if not isinstance(target, discord.TextChannel):
-            await ctx.respond("❌ Pick a regular text channel to post in.", ephemeral=True)
-            return
+    async def create(self, ctx: discord.ApplicationContext):
         await ctx.send_modal(CreateEventModal(
-            self.service, channel_id=target.id, repeat_unit=repeat, repeat_interval=every,
-            timezone=timezone, reminder_minutes=reminder))
+            self.service, default_channel=ctx.channel, timezone=DEFAULT_TIMEZONE))
 
     @event.command(name="list", description="List this server's active events")
     async def list_events(self, ctx: discord.ApplicationContext):

@@ -1,4 +1,4 @@
-py-cord == 2.6.0
+py-cord == 2.8.1
 python-dotenv
 requests
 Pillow
@@ -7,3 +7,4 @@ thefuzz
 lxml
 six
 tzdata
+dateparser

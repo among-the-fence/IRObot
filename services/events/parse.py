@@ -5,11 +5,14 @@ from datetime import datetime
 from typing import List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import dateparser
+
 from services.events.store import DEFAULT_OPTIONS
 
 MAX_OPTIONS = 5  # one button row; Edit/Delete take the second
 MAX_LABEL = 80   # Discord's button label limit
 MAX_DURATION_MINUTES = 14 * 24 * 60
+DEFAULT_DURATION_MINUTES = 60  # used when End is left blank
 
 _START_FORMATS = [
     "%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M %p", "%Y-%m-%d %I:%M%p", "%Y-%m-%d %I %p", "%Y-%m-%d %I%p",
@@ -28,6 +31,55 @@ def parse_start(text: str) -> datetime:
             continue
     raise ValueError("Couldn't read that start time. Use `YYYY-MM-DD HH:MM` (24h), "
                      "e.g. `2026-12-09 20:00` or `2026-12-09 8:00 PM`.")
+
+
+def _natural(text: str, base_local: datetime) -> Optional[datetime]:
+    """Natural-language date/time ('Friday 8pm', 'Dec 15 8pm') relative to a naive local base.
+    Ambiguous dates resolve to the future and numeric dates are month-first."""
+    return dateparser.parse(text, settings={
+        "RELATIVE_BASE": base_local,
+        "PREFER_DATES_FROM": "future",
+        "DATE_ORDER": "MDY",
+        "RETURN_AS_TIMEZONE_AWARE": False,
+    })
+
+
+def _local_now(tz: str, now: Optional[datetime]) -> datetime:
+    return now or datetime.now(ZoneInfo(tz)).replace(tzinfo=None, second=0, microsecond=0)
+
+
+def parse_when(text: str, tz: str, now: Optional[datetime] = None) -> datetime:
+    """Start time as naive local wall-clock in ``tz``. Exact formats first, then natural language."""
+    try:
+        return parse_start(text)
+    except ValueError:
+        pass
+    found = _natural((text or "").strip(), _local_now(tz, now)) if (text or "").strip() else None
+    if not found:
+        raise ValueError("Couldn't read that start time. Try `Friday 8pm`, `tomorrow 7:30pm`, "
+                         "`Dec 15 8pm` or `2026-12-15 20:00`.")
+    return found.replace(second=0, microsecond=0)
+
+
+def parse_end(text: Optional[str], start_local: datetime) -> int:
+    """Duration in minutes from an End field: blank (default), a length ('2 hours', '90m'),
+    or a clock time / date ('10pm', 'Dec 16 11pm') measured from the start."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return DEFAULT_DURATION_MINUTES
+    try:
+        return parse_duration(cleaned)
+    except ValueError:
+        pass
+    end = _natural(cleaned, start_local)
+    if not end:
+        raise ValueError("Couldn't read that end time. Try `10pm`, `2 hours` or `Dec 16 11pm`.")
+    minutes = int(round((end.replace(second=0, microsecond=0) - start_local).total_seconds() / 60))
+    if minutes < 5:
+        raise ValueError("The end has to be at least 5 minutes after the start.")
+    if minutes > MAX_DURATION_MINUTES:
+        raise ValueError("The end has to be after the start and within 14 days of it.")
+    return minutes
 
 
 def parse_duration(text: str) -> int:

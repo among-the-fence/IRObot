@@ -1,5 +1,6 @@
 """Event logic that touches Discord: posting, RSVP handling, thread membership, edits, deletes,
 and the periodic tick that posts, finishes and reminds."""
+import functools
 import logging
 import time
 from datetime import datetime
@@ -16,6 +17,26 @@ log = logging.getLogger(__name__)
 
 THREAD_ARCHIVE_MINUTES = 10080  # 7 days, Discord's longest
 MAX_POST_FAILURES = 5
+
+
+SLOW_INTERACTION_SECONDS = 1.5  # Discord gives a handler 3s to respond
+
+
+def _timed(fn):
+    """Warn when a button handler is slow, and say whether the click reached us late (gateway or
+    network) or we were slow to answer, so a '3 second' failure can be pinned on one side."""
+    @functools.wraps(fn)
+    async def wrapper(self, interaction, *args, **kwargs):
+        started = time.perf_counter()
+        arrival = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+        try:
+            return await fn(self, interaction, *args, **kwargs)
+        finally:
+            handled = time.perf_counter() - started
+            if arrival > SLOW_INTERACTION_SECONDS or handled > SLOW_INTERACTION_SECONDS:
+                log.warning("Slow %s: reached bot %.2fs after click, handled in %.2fs",
+                            fn.__name__, arrival, handled)
+    return wrapper
 
 
 class EventService:
@@ -88,6 +109,7 @@ class EventService:
 
     # ---- button handlers --------------------------------------------------------------
 
+    @_timed
     async def handle_rsvp(self, interaction: discord.Interaction, occ_id: int, option_id: int) -> None:
         result = await self.db.run(store.rsvp_click, occ_id, interaction.user.id, option_id)
         if result is None:
@@ -111,6 +133,7 @@ class EventService:
         except discord.HTTPException:
             log.exception("Could not %s user %s in thread %s", "add" if add else "remove", user_id, thread_id)
 
+    @_timed
     async def handle_edit(self, interaction: discord.Interaction, occ_id: int) -> None:
         from services.events.modals import EditEventModal  # local import: modals import this module
         state = await self.db.run(store.load_state, occ_id)
@@ -122,6 +145,7 @@ class EventService:
         else:
             await interaction.response.send_modal(EditEventModal(self, state))
 
+    @_timed
     async def handle_delete(self, interaction: discord.Interaction, occ_id: int) -> None:
         state = await self.db.run(store.load_state, occ_id)
         if not state:
