@@ -16,9 +16,12 @@ _STYLES = {
 
 class RsvpButton(discord.ui.Button):
     def __init__(self, service, occ_id: int, option: Option):
+        # Emoji-only and grey, like Apollo (a ❌ on a red button disappears). Custom options have
+        # no emoji, so they keep their text and colour.
         super().__init__(
-            label=option.label, emoji=option.emoji or None,
-            style=_STYLES.get(option.style, discord.ButtonStyle.secondary),
+            label=None if option.emoji else option.label, emoji=option.emoji or None,
+            style=discord.ButtonStyle.secondary if option.emoji
+            else _STYLES.get(option.style, discord.ButtonStyle.secondary),
             custom_id=f"evt:{occ_id}:o{option.id}", row=0,
         )
         self.service, self.occ_id, self.option_id = service, occ_id, option.id

@@ -67,4 +67,17 @@ MIGRATIONS = [
         PRIMARY KEY (occurrence_id, minutes_before)
     );
     """,
+    """
+    ALTER TABLE events ADD COLUMN post_lead_minutes INTEGER;   -- NULL = post when the last one ends
+    ALTER TABLE occurrences ADD COLUMN title TEXT;             -- NULL = use the series title
+    ALTER TABLE occurrences ADD COLUMN description TEXT;
+    ALTER TABLE occurrences ADD COLUMN scheduled_ts INTEGER;   -- slot in the series, even if moved
+    UPDATE occurrences SET scheduled_ts = start_ts;
+    """,
+    """
+    ALTER TABLE events ADD COLUMN mentions TEXT NOT NULL DEFAULT '';  -- pinged when a post goes up
+    """,
+    """
+    ALTER TABLE events ADD COLUMN remind_tentative INTEGER NOT NULL DEFAULT 0;
+    """,
 ]

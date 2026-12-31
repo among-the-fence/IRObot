@@ -6,12 +6,13 @@ import discord
 from discord.ext import tasks
 
 from services.events import parse, store
+from services.events.edit import PickEventView
 from services.events.modals import CreateEventModal
 from services.events.service import EventService
 
 log = logging.getLogger(__name__)
 
-DEFAULT_TIMEZONE = os.getenv("EVENT_DEFAULT_TZ", "America/Chicago")
+DEFAULT_TIMEZONE = os.getenv("EVENT_DEFAULT_TZ", "America/New_York")
 
 
 class EventsCog(discord.Cog):
@@ -43,6 +44,15 @@ class EventsCog(discord.Cog):
     async def create(self, ctx: discord.ApplicationContext):
         await ctx.send_modal(CreateEventModal(
             self.service, default_channel=ctx.channel, timezone=DEFAULT_TIMEZONE))
+
+    @event.command(name="edit", description="Edit or delete an event or series")
+    async def edit_event(self, ctx: discord.ApplicationContext):
+        events = await self.service.db.run(store.list_active_events, ctx.guild_id)
+        mine = [e for e in events if self.service.can_manage(ctx.author, e)]
+        if not mine:
+            await ctx.respond("There are no active events you can edit.", ephemeral=True)
+            return
+        await ctx.respond(view=PickEventView(self.service, mine[:25]), ephemeral=True)
 
     @event.command(name="list", description="List this server's active events")
     async def list_events(self, ctx: discord.ApplicationContext):

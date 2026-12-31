@@ -83,7 +83,12 @@ class EventService:
         if not state or state.occ.status != "pending":
             return
         channel = await self._channel(state.event.channel_id)
+        mentions = {}
+        if state.event.mentions:  # who may be picked is checked in the mentions form
+            mentions = {"content": state.event.mention_text(),
+                        "allowed_mentions": discord.AllowedMentions(everyone=True, roles=True, users=True)}
         message = await channel.send(
+            **mentions,
             embed=self._embed(state, getattr(channel, "guild", None)),
             view=RsvpView(self, occ_id, state.options),
         )
@@ -96,16 +101,26 @@ class EventService:
         except discord.HTTPException:
             log.exception("Could not create thread for occurrence %s", occ_id)
 
-    async def refresh_message(self, occ_id: int) -> None:
+    async def refresh_message(self, occ_id: int, buttons: bool = False) -> None:
         state = await self.db.run(store.load_state, occ_id)
         if not state or not state.occ.message_id:
             return
         try:
             channel = await self._channel(state.occ.channel_id)
             message = channel.get_partial_message(state.occ.message_id)
-            await message.edit(embed=self._embed(state, getattr(channel, "guild", None)))
+            changes = {"view": RsvpView(self, occ_id, state.options)} if buttons else {}
+            await message.edit(embed=self._embed(state, getattr(channel, "guild", None)), **changes)
         except discord.NotFound:
             pass
+
+    async def sync_thread(self, occ: store.Occurrence, before: list) -> None:
+        """Add or remove thread members after the signup options changed."""
+        if not occ.thread_id:
+            return
+        after = await self.db.run(store.thread_member_ids, occ.id)
+        channel = await self._channel(occ.channel_id)
+        for user_id in set(before) ^ set(after):
+            await self._sync_thread_member(channel.guild, occ.thread_id, user_id, add=user_id in after)
 
     # ---- button handlers --------------------------------------------------------------
 
@@ -135,7 +150,7 @@ class EventService:
 
     @_timed
     async def handle_edit(self, interaction: discord.Interaction, occ_id: int) -> None:
-        from services.events.modals import EditEventModal  # local import: modals import this module
+        from services.events import edit  # local import: keeps the panel's UI out of module load
         state = await self.db.run(store.load_state, occ_id)
         if not state:
             await interaction.response.send_message("This event no longer exists.", ephemeral=True)
@@ -143,7 +158,9 @@ class EventService:
             await interaction.response.send_message(
                 "Only the event's creator or someone with Manage Server can edit it.", ephemeral=True)
         else:
-            await interaction.response.send_modal(EditEventModal(self, state))
+            scope = "oneoff" if state.event.repeat_unit == "none" else "event"
+            data = await self.db.run(edit.load_panel, state.event.id, occ_id)
+            await interaction.response.send_message(view=edit.EditPanel(self, data, scope), ephemeral=True)
 
     @_timed
     async def handle_delete(self, interaction: discord.Interaction, occ_id: int) -> None:
@@ -212,7 +229,7 @@ class EventService:
     async def _remind_due(self, now_ts: int) -> None:
         for occ, minutes in await self.db.run(store.due_reminders, now_ts):
             try:
-                member_ids = await self.db.run(store.thread_member_ids, occ.id)
+                member_ids = await self.db.run(store.reminder_member_ids, occ.id)
                 state = await self.db.run(store.load_state, occ.id)
                 if occ.thread_id and member_ids and state:
                     thread = await self._channel(occ.thread_id)

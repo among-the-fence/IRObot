@@ -1,4 +1,3 @@
-import base64
 import io
 import json
 import math
@@ -10,7 +9,6 @@ import re
 from typing import List
 
 import discord
-import openai
 from PIL import Image, ImageDraw
 from discord import option, Color
 from dotenv import load_dotenv
@@ -35,8 +33,6 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 bot = discord.Bot(debug_guilds=[os.getenv('DEFAULT_GUILD')])
-if os.getenv("OPENAI_API_KEY"):
-    openai.api_key = os.getenv("OPENAI_API_KEY")
 
 env = {
     "DEV": {
@@ -51,7 +47,7 @@ env = {
     }
 }
 
-hero_list = HeroList(os.getenv('DOTA_TOKEN'))
+hero_list = HeroList()
 pudge = None
 io_moji = None
 activation_owner = None
@@ -377,6 +373,15 @@ class BanSelectionView(discord.ui.View):
         self.stop()
 
 
+class TestPlayer:
+    """Stand-in for a Discord member, used by the DEV-only BAPBAP test button."""
+
+    def __init__(self, number):
+        self.id = -number  # real Discord ids are never negative
+        self.display_name = f"Test Player {number}"
+        self.mention = f"**{self.display_name}**"
+
+
 class BapbapView(discord.ui.View):
     async def on_timeout(self):
         for child in self.children:
@@ -471,6 +476,25 @@ class BapbapView(discord.ui.View):
         await interaction.response.defer()
         await self._run_game()
 
+    @discord.ui.button(label="TEST 6 players", row=1, style=discord.ButtonStyle.secondary)
+    async def test_fill_button(self, button, interaction):
+        global bapbap_poll
+        if not (os.getenv('ENV') == 'DEV' and get_env_attribute('hacky_one_click')):
+            await interaction.response.defer()
+            return
+
+        if interaction.user not in bapbap_poll.users:
+            bapbap_poll.user_reacted(interaction.user)
+        # 6 players, or 8 when teams of 4 can't be made from 6
+        target = 8 if bapbap_poll.team_size == 4 else 6
+        number = 1
+        while len(bapbap_poll.users) < target:
+            bapbap_poll.user_reacted(TestPlayer(number))
+            number += 1
+
+        await interaction.response.defer()
+        await self._run_game()
+
     @discord.ui.button(label="Cancel", row=0, style=discord.ButtonStyle.danger)
     async def cancel_button(self, button, interaction):
         global bapbap_poll
@@ -498,8 +522,8 @@ async def wiggle(ctx):
     if not wiggle_poll.active:
         wiggle_poll.start(ctx.user)
         view = MyView(timeout=get_env_attribute('timeout'))
-        view.children[0].emoji = io_moji
-        view.children[1].emoji = pudge
+        view.children[0].emoji = io_moji or "✅"
+        view.children[1].emoji = pudge or "❌"
         if not (os.getenv('ENV') == 'DEV' and get_env_attribute('hacky_one_click')):
             view.children = [x for x in view.children if "TEST" not in x.label]
 
@@ -523,10 +547,13 @@ async def bapbap(ctx, player_count: int = None, bans: bool = True, team_size: in
         await ctx.defer()
         bapbap_poll.start(ctx.user, player_count=player_count, bans_enabled=bans, team_size=team_size)
         view = BapbapView(timeout=get_env_attribute('timeout'))
+        if not (os.getenv('ENV') == 'DEV' and get_env_attribute('hacky_one_click')):
+            view.remove_item(next(x for x in view.children if "TEST" in x.label))
         try:
             await ctx.followup.send(embed=bapbap_poll.build_embed(), view=view,
                                     file=discord.File("services/bapbap/images/Logo.webp", filename="logo.webp"))
         except Exception:
+            logger.exception("bapbap: could not post the sign-up message")
             bapbap_poll.end()
     else:
         await ctx.respond("A BAPBAP session is already active.", ephemeral=True)
@@ -536,7 +563,11 @@ async def bapbap(ctx, player_count: int = None, bans: bool = True, team_size: in
 async def bap(ctx):
     hero = random.choice(bapbap_hero_list.heroes)
     display = bapbap_hero_list._get_display_name(hero)
-    await ctx.respond(f"{ctx.user.mention} got **{display}**!")
+    card = bapbap_image_with_name(f"services/bapbap/images/{hero}.png", ctx.user.display_name, display)
+    image = io.BytesIO()
+    card.save(image, format="JPEG")
+    image.seek(0)
+    await ctx.respond(f"{ctx.user.mention} got **{display}**!", file=discord.File(image, filename="bap.jpg"))
 
 
 @bot.slash_command(name="again", description="Another round!")
@@ -661,14 +692,14 @@ async def refresh(ctx):
     await ctx.defer()
     global wiggle_poll
     wiggle_poll = WigglePoll()
-    dota_toekn = os.getenv("DOTA_TOKEN")
-    if dota_toekn and dota_toekn != "":
-        await ctx.followup.send("Doing a refresh")
-        hero_list.refresh(dota_toekn)
-        await ctx.followup.send("Refresh did")
-
-    else:
-        await ctx.followup.send("Can't refresh without a token")
+    await ctx.followup.send("Doing a refresh")
+    try:
+        hero_list.refresh()
+    except Exception:
+        logger.exception("Hero refresh failed")
+        await ctx.followup.send("Refresh failed, keeping the old hero list")
+        return
+    await ctx.followup.send(f"Refresh did: {len(hero_list.hero_list)} heroes")
 
 
 @bot.slash_command(name="game", description="Can't pick a game")
@@ -682,68 +713,6 @@ async def random_game(ctx, player_count: int):
         await ctx.respond(f"{player_count}: {GameList().get_rand(player_count)}")
     else:
         await ctx.respond("very funny.\n" + GameList().get_all())
-
-@bot.slash_command(name="aitext", description="Write a story")
-@option("prompt", description="Prompt?")
-@option("randomness", description="0-10", required=False)
-@option("max_length", description="how long?", required=False)
-async def open_api_generate(ctx, prompt:str, randomness: int, max_length:int):
-    await ctx.defer()
-    try:
-        prompt = prompt or "Story about a butterfly princess"
-        randomness = sorted([1, randomness or 7, 10])[1]/10
-        max_length = sorted([1, max_length or 250, 2000])[1]
-
-        response = openai.Completion.create(
-            model="text-davinci-003",
-            prompt=prompt,
-            temperature=randomness,
-            max_tokens=max_length
-        )
-        await ctx.followup.send(">" + prompt + "\n" + response['choices'][0]['text'])
-    except Exception as e:
-        await ctx.followup.send(f"> {prompt}\nError: {e}")
-
-def decode_img(msg):
-    msg = base64.b64decode(msg)
-    buf = io.BytesIO(msg)
-    img = Image.open(buf)
-    return img
-
-
-@bot.slash_command(name="aiimage", description="Make image")
-@option("prompt", description="What to make?")
-@option("count", description="Generatead count, 1-10", required=False)
-async def open_api_generate(ctx, prompt:str, count: int):
-    await ctx.defer()
-    prompt = prompt or "butterfly princess"
-    try:
-        count = sorted([1, count or 1, 10])[1]
-        image_resp = openai.Image.create(prompt=prompt, n=count, response_format='b64_json')
-        # https://beta.openai.com/docs/guides/images
-        # print(image_resp['data'][0])
-        images = []
-        for i in image_resp['data']:
-            images.append(decode_img(i['b64_json']))
-
-        cols = math.ceil(math.sqrt(count))
-        rows = math.ceil(count/cols)
-        out = Image.new('RGB', (images[0].width * cols, images[0].height * rows), color=(47, 49, 54, 0))
-        x = 0
-        y = 0
-        for i in images:
-            out.paste(i, (x * i.width, y * i.height))
-            x += 1
-            if x == cols:
-                y += 1
-                x = 0
-        if count > 4:
-            out = out.resize((int(out.width*.5), int(out.height*.5)))
-        out.save("images.png")
-        await ctx.followup.send(f"> {prompt}", file=discord.File("images.png", filename="images.png"))
-    except Exception as e:
-        await ctx.followup.send(f"> {prompt}\nError: {e}")
-
 
 def simple_format(field):
     if type(field) is list:

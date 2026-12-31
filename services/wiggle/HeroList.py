@@ -7,17 +7,22 @@ from typing import Dict
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+# Dota's public hero list; needs no API key
+HERO_LIST_URL = "https://www.dota2.com/datafeed/herolist?language=english"
+
 
 class HeroList:
-    def __init__(self, dota_token: str = None):
+    def __init__(self):
+        heroes = None
         if exists("heroData.json"):
             with open("heroData.json", 'r') as herodatafile:
-                heroesjson = json.loads(herodatafile.read())
-                self._raw = heroesjson
-                heroes = heroesjson['heroes']
-        elif dota_token:
-            heroes = self.fetch(dota_token)
+                heroes = json.loads(herodatafile.read())['heroes']
         else:
+            try:
+                heroes = self.fetch()
+            except (requests.RequestException, ValueError, KeyError) as e:
+                print(f"Could not fetch the hero list: {e}")
+        if not heroes:
             print("super fail fallback hero list")
             heroes = [{'localized_name': "hero1", 'id': 1, 'name': 'hero1'},
                       {'localized_name': "hero2", 'id': 2, 'name': 'hero2'},
@@ -35,30 +40,34 @@ class HeroList:
         self.hero_list = []
         self.list_to_objects(heroes, name_map)
 
-    def fetch(self, dota_token):
-        raw_content = requests.get(
-                f"https://api.steampowered.com/IEconDOTA2_570/GetHeroes/v0001/?key={dota_token}&language=en-US").content
-        self._raw = raw_content
-        heroesjson = json.loads(raw_content)
-        open("heroData.json", 'w').write(json.dumps(heroesjson['result']))
-        # for h in heroesjson['result']['heroes']:
-        #     print(h)
-        return heroesjson['result']['heroes']
+    def fetch(self):
+        """Download the hero list and save it to heroData.json. Raises without saving on a bad reply."""
+        response = requests.get(HERO_LIST_URL, timeout=20)
+        response.raise_for_status()
+        heroes = [{'name': h['name'], 'id': h['id'], 'localized_name': h['name_loc']}
+                  for h in response.json()['result']['data']['heroes']]
+        if not heroes:
+            raise ValueError("the hero list came back empty")
+        with open("heroData.json", 'w') as herodatafile:
+            herodatafile.write(json.dumps({'heroes': heroes, 'status': 200, 'count': len(heroes)}))
+        return heroes
 
-    def refresh(self, dota_token):
+    def refresh(self):
         if exists("namemap.json"):
             with open("namemap.json", "r") as namemapfile:
                 name_map = json.loads(namemapfile.read())
         else:
             name_map = {"Lifestealer": "Weird Dog"}
-        self.list_to_objects(self.fetch(dota_token), name_map)
+        self.list_to_objects(self.fetch(), name_map)
 
     def list_to_objects(self, heroes, name_map: Dict[str, str]):
-        self.hero_list.clear()
+        # build the whole list first so a failure part way leaves the old one in place
+        loaded = []
         for h in heroes:
             i = Hero(h, name_map)
             i.preload_image()
-            self.hero_list.append(i)
+            loaded.append(i)
+        self.hero_list[:] = loaded
 
     def fix_team_name(self, name: str):
         if name.islower():
@@ -180,24 +189,28 @@ class Hero:
     @staticmethod
     def scale_font(box_max_width, text, starting_size, box_max_height=99999999):
         font = ImageFont.truetype("fonts/Trajan Pro Bold.ttf", starting_size)
-        bbox = font.getbbox(text)
-        original_text = text
         font_size = starting_size
         chunk_text = [text]
-        while bbox[2] > box_max_width and font_size > 10:
+
+        # Pillow can't measure text containing line breaks, so measure one line at a time
+        def measure():
+            boxes = [font.getbbox(line) for line in chunk_text]
+            return max((b[2] for b in boxes), default=0), max((b[3] for b in boxes), default=0)
+
+        width, line_height = measure()
+        while font_size > 10 and (width > box_max_width or line_height * 1.3 * len(chunk_text) > box_max_height):
             font_size = font_size - 1
             font = ImageFont.truetype("fonts/Trajan Pro Bold.ttf", font_size)
-            chunk_text = Hero.break_text(original_text, font, box_max_width, box_max_height)
-            text = "\n".join(chunk_text)
-            bbox = font.getbbox(text)
-        return font, chunk_text, bbox[3]
+            chunk_text = Hero.break_text(text, font, box_max_width, box_max_height)
+            width, line_height = measure()
+        return font, chunk_text, line_height
 
     def preload_image(self):
         if not exists(self.image_path):
+            response = requests.get("http://cdn.dota2.com/apps/dota2/images/heroes/" + self.img_name,
+                                    stream=True, timeout=20)
+            response.raise_for_status()  # never cache an error page as a portrait
             with open(self.image_path, 'wb') as handle:
-                response = requests.get("http://cdn.dota2.com/apps/dota2/images/heroes/" + self.img_name, stream=True)
-                if not response.ok:
-                    print(response)
                 for block in response.iter_content(1024):
                     if not block:
                         break

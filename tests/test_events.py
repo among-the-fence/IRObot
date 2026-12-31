@@ -148,8 +148,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.q(store.list_active_events, 1), [])
 
     def test_reminders_fire_once_inside_window(self):
-        _, occ_id = self.make()
+        event_id, occ_id = self.make()
         self.q(store.mark_posted, occ_id, 2, 555)
+        self.q(store.set_reminder, event_id, 60, ANCHOR_TS - 7200)
         self.assertEqual(self.q(store.due_reminders, ANCHOR_TS - 3601), [])
         due = self.q(store.due_reminders, ANCHOR_TS - 3600)
         self.assertEqual([(o.id, mb) for o, mb in due], [(occ_id, 60)])
@@ -157,17 +158,17 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.q(store.due_reminders, ANCHOR_TS - 60), [])
         self.assertEqual(self.q(store.due_reminders, ANCHOR_TS + 1), [])
 
-    def test_reschedule_moves_live_occurrence_and_resets_reminders(self):
-        event_id, occ_id = self.make()
+    def test_reschedule_moves_posted_one_off_and_resets_reminders(self):
+        event_id, occ_id = self.make(unit="none")
         self.q(store.mark_posted, occ_id, 2, 555)
         self.q(store.mark_reminder_sent, occ_id, 60)
         new_anchor = datetime(2026, 12, 10, 19, 0)
-        self.q(store.reschedule_event, event_id, anchor_local=new_anchor, timezone=TZ,
-               repeat_unit="weekly", repeat_interval=1)
+        self.q(store.reschedule_series, event_id, duration_minutes=180, anchor_local=new_anchor,
+               repeat_unit="none", repeat_interval=1)
         occ = self.q(store.get_occurrence, occ_id)
         self.assertEqual(occ.start_ts, ANCHOR_TS + 23 * 3600)
-        self.assertEqual(occ.end_ts - occ.start_ts, 300 * 60)
-        self.assertEqual(len(self.q(store.due_reminders, occ.start_ts - 3600)), 1)
+        self.assertEqual(occ.end_ts - occ.start_ts, 180 * 60)
+        self.assertEqual(len(self.q(store.due_reminders, occ.start_ts - 900)), 1)
 
     def test_delete_cascades(self):
         event_id, occ_id = self.make()

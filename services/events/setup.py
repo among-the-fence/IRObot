@@ -1,23 +1,21 @@
-"""Step two of event creation: after the Apollo-style form, a private panel for the settings that
-don't fit in a 5-field modal (repeat, reminder, custom RSVP buttons), then Post."""
+"""Step two of event creation: after the Apollo-style form, a private card showing what will be
+posted, with an Edit button per setting, then Post."""
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Optional, Tuple
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 import discord
 
-from services.events import parse, store
+from services.events import store
+from services.events.cards import (PANEL_TIMEOUT_SECONDS, DetailsModal, MentionsModal, Notice, OptionsModal, PanelButton,
+                                   PanelData, PostModal, ReminderModal, TimeModal, card, lead_label,
+                                   mentions_text,
+                                   reminder_text, repeat_choices, signup_text)
 
-REMINDER_CHOICES = [  # (label, minutes before start)
-    ("No reminder", 0),
-    ("15 minutes before", 15),
-    ("1 hour before", 60),
-    ("1 day before", 1440),
-]
-DEFAULT_REMINDER = 60
-PANEL_TIMEOUT_SECONDS = 900
+DEFAULT_REMINDER = 15
+DEFAULT_POST_LEAD = 34 * 60  # repeating events post 1 day 10 hours ahead
 
 
 @dataclass
@@ -34,7 +32,10 @@ class PendingEvent:
     repeat_interval: int = 1
     reminder_minutes: int = DEFAULT_REMINDER
     options: list = field(default_factory=lambda: list(store.DEFAULT_OPTIONS))
+    post_lead_minutes: Optional[int] = DEFAULT_POST_LEAD  # only used by repeating events
     posted: bool = False
+    mentions: str = ""
+    remind_tentative: bool = False
 
     @property
     def start_ts(self) -> int:
@@ -45,138 +46,120 @@ class PendingEvent:
         return self.start_ts + self.minutes * 60
 
 
-def repeat_choices(start_local: datetime) -> List[Tuple[str, str, int]]:
-    """(label, unit, interval) for the Repeat dropdown, worded for this event's start day."""
-    weekday = start_local.strftime("%A")
-    return [
-        ("Doesn't repeat", "none", 1),
-        ("Daily", "daily", 1),
-        (f"Weekly on {weekday}", "weekly", 1),
-        (f"Every 2 weeks on {weekday}", "weekly", 2),
-        (f"Monthly on day {start_local.day}", "monthly", 1),
-    ]
-
-
-def _fmt_duration(minutes: int) -> str:
-    hours, rest = divmod(minutes, 60)
-    if minutes < 60:
-        return f"{minutes} min"
-    return f"{hours}h" if not rest else f"{hours}h {rest}m"
-
-
-def summary(p: PendingEvent) -> str:
-    repeat = next(label for label, unit, interval in repeat_choices(p.start_local)
-                  if (unit, interval) == (p.repeat_unit, p.repeat_interval))
-    reminder = next((label for label, m in REMINDER_CHOICES if m == p.reminder_minutes),
-                    f"{p.reminder_minutes} minutes before")
-    buttons = " · ".join(("" if joins else "~") + label for label, _e, _s, joins in p.options)
-    return (
-        f"**{p.title}**\n"
-        f"🗓️ <t:{p.start_ts}:F> (<t:{p.start_ts}:R>) · runs {_fmt_duration(p.minutes)}\n"
-        f"📍 <#{p.channel_id}>\n"
-        f"🔁 {repeat}\n"
-        f"⏰ {reminder}\n"
-        f"🔘 {buttons}  *(~ = doesn't join the thread)*\n\n"
-        "Adjust anything below, then press **Post event**."
-    )
-
-
 def create_pending_event(conn, p: PendingEvent) -> int:
     """Persist a pending event; returns its first occurrence id."""
     _, occ_id = store.create_event(
         conn, guild_id=p.guild_id, channel_id=p.channel_id, title=p.title, description=p.description,
         anchor_local=p.start_local, timezone=p.timezone, duration_minutes=p.minutes,
         repeat_unit=p.repeat_unit, repeat_interval=p.repeat_interval, created_by=p.creator_id,
-        options=p.options, reminders=[p.reminder_minutes] if p.reminder_minutes else [])
+        post_lead_minutes=None if p.repeat_unit == "none" else p.post_lead_minutes,
+        mentions=p.mentions, options=p.options, reminders=[p.reminder_minutes] if p.reminder_minutes else [])
+    if p.remind_tentative:
+        store.set_remind_tentative(conn, store.get_occurrence(conn, occ_id).event_id, True)
     return occ_id
 
 
-class RsvpOptionsModal(discord.ui.Modal):
-    def __init__(self, panel: "SetupPanel"):
-        super().__init__(title="Custom RSVP buttons")
-        self.panel = panel
-        self.add_item(discord.ui.InputText(
-            label="Buttons, separated by commas", style=discord.InputTextStyle.long, required=False,
-            placeholder="Playing, Spectating, ~Can't make it", max_length=300,
-            value=", ".join(("" if joins else "~") + label for label, _e, _s, joins in panel.pending.options)
-            if not panel.uses_default_options() else None))
-
-    async def callback(self, interaction: discord.Interaction):
-        try:
-            self.panel.pending.options = parse.parse_options(self.children[0].value)
-        except ValueError as err:
-            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
-            return
-        await self.panel.refresh(interaction)
+def pending_data(p: PendingEvent) -> PanelData:
+    """A pending event in the shape the shared forms read."""
+    event = store.Event(
+        id=0, guild_id=p.guild_id, channel_id=p.channel_id, title=p.title, description=p.description,
+        anchor_local=p.start_local, timezone=p.timezone, duration_minutes=p.minutes,
+        repeat_unit=p.repeat_unit, repeat_interval=p.repeat_interval, created_by=p.creator_id,
+        active=True, post_lead_minutes=p.post_lead_minutes, mentions=p.mentions,
+        remind_tentative=p.remind_tentative)
+    occ = store.Occurrence(
+        id=0, event_id=0, idx=0, start_ts=p.start_ts, end_ts=p.end_ts, post_at=0, status="pending",
+        channel_id=None, message_id=None, thread_id=None, title=None, description=None,
+        scheduled_ts=p.start_ts)
+    options = [store.Option(0, *option) for option in p.options]
+    reminders = [p.reminder_minutes] if p.reminder_minutes else []
+    return PanelData(store.EventState(event, occ, options, {}), event, reminders, None)
 
 
-class RepeatSelect(discord.ui.Select):
-    def __init__(self, panel: "SetupPanel"):
-        super().__init__(placeholder="Repeat", row=0, options=[
-            discord.SelectOption(label=label, value=f"{unit}:{interval}")
-            for label, unit, interval in repeat_choices(panel.pending.start_local)])
-        self.panel = panel
-
-    async def callback(self, interaction: discord.Interaction):
-        self.panel.set_repeat(self.values[0])
-        await self.panel.refresh(interaction)
-
-
-class ReminderSelect(discord.ui.Select):
-    def __init__(self, panel: "SetupPanel"):
-        super().__init__(placeholder="Reminder", row=1, options=[
-            discord.SelectOption(label=label, value=str(minutes)) for label, minutes in REMINDER_CHOICES])
-        self.panel = panel
-
-    async def callback(self, interaction: discord.Interaction):
-        self.panel.set_reminder(self.values[0])
-        await self.panel.refresh(interaction)
+def setup_blocks(p: PendingEvent) -> list:
+    data = pending_data(p)
+    repeat = data.series.repeat_text()
+    post = f"Posts to <#{p.channel_id}> when you press **Post event**"
+    if p.repeat_unit != "none":
+        post += f"\nLater ones: {lead_label(p.post_lead_minutes)}"
+    return [
+        (f"## {p.title}\n{p.description}\n-# Not posted yet.", DetailsModal),
+        None,
+        (f"**When**\n<t:{p.start_ts}:F> - <t:{p.end_ts}:t> (<t:{p.start_ts}:R>)\n{repeat}", TimeModal),
+        None,
+        (f"**Event post**\n{post}", PostModal),
+        None,
+        (f"**Event mentions**\n{mentions_text(data.series)}", MentionsModal),
+        None,
+        (f"**Reminders**\n{reminder_text(data.reminders, p.remind_tentative)}", ReminderModal),
+        None,
+        (f"**Signup options**\n{signup_text(data.state.options, p.remind_tentative)}", OptionsModal),
+    ]
 
 
-class SetupPanel(discord.ui.View):
+class SetupPanel(discord.ui.DesignerView):
+    scope = "oneoff"  # so the time form offers Repeats
+
     def __init__(self, service, pending: PendingEvent):
         super().__init__(timeout=PANEL_TIMEOUT_SECONDS)
         self.service, self.pending = service, pending
-        self.repeat_select, self.reminder_select = RepeatSelect(self), ReminderSelect(self)
-        self.add_item(self.repeat_select)
-        self.add_item(self.reminder_select)
-        self._sync_defaults()
+        self.post_button = PanelButton("Post event", self.post, discord.ButtonStyle.success)
+        self._build()
 
-    def set_repeat(self, value: str) -> None:
-        unit, interval = value.split(":")
-        self.pending.repeat_unit, self.pending.repeat_interval = unit, int(interval)
+    @property
+    def data(self) -> PanelData:
+        return pending_data(self.pending)
 
-    def set_reminder(self, value: str) -> None:
-        self.pending.reminder_minutes = int(value)
+    def _opens(self, modal):
+        async def show(interaction):
+            await interaction.response.send_modal(modal(self))
+        return show
 
-    def uses_default_options(self) -> bool:
-        return self.pending.options == list(store.DEFAULT_OPTIONS)
+    def _build(self) -> None:
+        self.clear_items()
+        self.add_item(card(setup_blocks(self.pending), self._opens))
+        self.add_item(discord.ui.ActionRow(self.post_button, PanelButton("Cancel", self.cancel)))
 
-    def _sync_defaults(self) -> None:
-        """Mark the current choice as selected so the dropdowns show it after each edit."""
-        current_repeat = f"{self.pending.repeat_unit}:{self.pending.repeat_interval}"
-        for opt in self.repeat_select.options:
-            opt.default = opt.value == current_repeat
-        for opt in self.reminder_select.options:
-            opt.default = opt.value == str(self.pending.reminder_minutes)
+    async def _redraw(self, interaction, **changes) -> None:
+        if self.pending.posted:
+            await interaction.response.send_message("Already posted.", ephemeral=True)
+            return
+        for name, value in changes.items():
+            setattr(self.pending, name, value)
+        self._build()
+        await interaction.response.edit_message(view=self)
 
-    async def refresh(self, interaction: discord.Interaction) -> None:
-        self._sync_defaults()
-        await interaction.response.edit_message(content=summary(self.pending), view=self)
+    async def save_details(self, interaction, title: str, description: str) -> None:
+        await self._redraw(interaction, title=title, description=description)
 
-    @discord.ui.button(label="Custom RSVP buttons", style=discord.ButtonStyle.secondary, row=2)
-    async def rsvp_buttons(self, button: discord.ui.Button, interaction: discord.Interaction):
-        await interaction.response.send_modal(RsvpOptionsModal(self))
+    async def save_time(self, interaction, start: datetime, start_ts: int, minutes: int,
+                        unit: str, interval: int) -> None:
+        await self._redraw(interaction, start_local=start, minutes=minutes,
+                           repeat_unit=unit, repeat_interval=interval)
 
-    @discord.ui.button(label="Post event", style=discord.ButtonStyle.success, row=2)
-    async def post(self, button: discord.ui.Button, interaction: discord.Interaction):
+    async def save_post(self, interaction, channel_id: int, lead: Optional[int]) -> None:
+        await self._redraw(interaction, channel_id=channel_id, post_lead_minutes=lead)
+
+    async def save_mentions(self, interaction, mentions: str) -> None:
+        await self._redraw(interaction, mentions=mentions)
+
+    async def save_options(self, interaction, options) -> None:
+        # the form only carries labels, so give known ones their emoji back
+        known = {label.lower(): emoji for label, emoji, _s, _j in [*store.DEFAULT_OPTIONS, *self.pending.options]}
+        await self._redraw(interaction, options=[
+            (label, emoji or known.get(label.lower()), style, joins) for label, emoji, style, joins in options])
+
+    async def save_reminder(self, interaction, minutes: int, tentative: bool) -> None:
+        await self._redraw(interaction, reminder_minutes=minutes, remind_tentative=tentative)
+
+    async def post(self, interaction: discord.Interaction) -> None:
         p = self.pending
         if p.posted:
             await interaction.response.send_message("Already posted.", ephemeral=True)
             return
         if p.end_ts <= time.time():
             await interaction.response.send_message(
-                "❌ That event would already be over. Cancel and start again with a future time.", ephemeral=True)
+                "❌ That event would already be over. Edit the time first.", ephemeral=True)
             return
         p.posted = True  # set before any await so a double-click can't create it twice
         await interaction.response.defer()
@@ -185,14 +168,13 @@ class SetupPanel(discord.ui.View):
         try:
             await self.service.post_occurrence(occ_id)
         except discord.HTTPException as err:
-            await interaction.edit_original_response(
-                content=f"Event saved, but I couldn't post it in <#{p.channel_id}> ({err.text}). "
-                        "I'll keep retrying; check my permissions there.", view=None)
+            await interaction.edit_original_response(view=Notice(
+                f"Event saved, but I couldn't post it in <#{p.channel_id}> ({err.text}). "
+                "I'll keep retrying; check my permissions there."))
             return
-        await interaction.edit_original_response(
-            content=f"✅ Posted in <#{p.channel_id}>. Starts <t:{p.start_ts}:F> (<t:{p.start_ts}:R>).", view=None)
+        await interaction.edit_original_response(view=Notice(
+            f"✅ Posted in <#{p.channel_id}>. Starts <t:{p.start_ts}:F> (<t:{p.start_ts}:R>)."))
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=2)
-    async def cancel(self, button: discord.ui.Button, interaction: discord.Interaction):
+    async def cancel(self, interaction: discord.Interaction) -> None:
         self.stop()
-        await interaction.response.edit_message(content="Cancelled. Nothing was posted.", view=None)
+        await interaction.response.edit_message(view=Notice("Cancelled. Nothing was posted."))
