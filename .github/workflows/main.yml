@@ -83,7 +83,8 @@ jobs:
             --arg file "$PINNED_FILE" \
             '{stackFileContent: $file, env: (.Env // []), prune: false, pullImage: true}')
 
-          curl -sf -X PUT \
+          # The response repeats the stack's variables, secrets included: never print it
+          curl -sf -o /dev/null -X PUT \
             -H "X-API-Key: $PORTAINER_KEY" \
             -H "Content-Type: application/json" \
             "https://portainer.mattyflix.com/api/stacks/${STACK_ID}?endpointId=${ENDPOINT_ID}" \
