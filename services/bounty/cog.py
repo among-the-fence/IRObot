@@ -9,6 +9,9 @@ from services.bounty.views import BountyView, NoteView
 
 log = logging.getLogger(__name__)
 
+THREAD_ARCHIVE_MINUTES = 10080  # 7 days, Discord's longest
+THREAD_EXISTS = 160004  # Discord error code
+
 PRIORITY_CHOICES = [discord.OptionChoice(name=label, value=key) for key, (label, _m, _c) in cards.PRIORITIES.items()]
 
 
@@ -187,16 +190,41 @@ class BountyCog(discord.Cog):
             await interaction.response.send_message(text, ephemeral=True)
             return
         await interaction.response.edit_message(embed=cards.bounty_embed(row), view=self._view("bounty", row))
-        if action == "complete" and interaction.user.id != row["requester_id"]:
-            text = f"✅ <@{row['requester_id']}>, <@{interaction.user.id}> completed your bounty #{row['id']}."
-            if comment:
-                text += "\n" + "\n".join(f"> {line}" for line in comment.splitlines())
+        if action in ("complete", "cancel"):
+            await self._announce(interaction, row, comment)
+
+    async def _announce(self, interaction: discord.Interaction, row, comment: str):
+        """Post the closing comment, and tell the requester about a completion, in a thread under the card."""
+        closer, requester = interaction.user.id, row["requester_id"]
+        ping = row["status"] == "done" and closer != requester
+        if not ping and not comment:
+            return
+        verb = "completed" if row["status"] == "done" else "cancelled"
+        text = (f"✅ <@{requester}>, <@{closer}> completed your bounty #{row['id']}." if ping
+                else f"<@{closer}> {verb} bounty #{row['id']}.")
+        if comment:
+            text += "\n" + "\n".join(f"> {line}" for line in comment.splitlines())
+        send_args = dict(allowed_mentions=discord.AllowedMentions(
+            everyone=False, roles=False, users=[discord.Object(requester)] if ping else []))
+        try:
+            await (await self._thread(interaction.message, row)).send(text[:2000], **send_args)
+        except discord.DiscordException as err:
+            # no thread permission, or the card is somewhere that can't have one
+            log.warning("No thread for bounty %s, replying instead: %s", row["id"], err)
             try:
-                await interaction.message.reply(
-                    text[:2000], allowed_mentions=discord.AllowedMentions(
-                        everyone=False, roles=False, users=[discord.Object(row["requester_id"])]))
-            except discord.HTTPException as err:
-                log.warning("Could not announce bounty %s: %s", bounty_id, err)
+                await interaction.message.reply(text[:2000], **send_args)
+            except discord.HTTPException as reply_err:
+                log.warning("Could not announce bounty %s: %s", row["id"], reply_err)
+
+    async def _thread(self, message: discord.Message, row):
+        try:
+            return await message.create_thread(
+                name=f"#{row['id']} {row['title']}"[:100], auto_archive_duration=THREAD_ARCHIVE_MINUTES)
+        except discord.HTTPException as err:
+            if err.code != THREAD_EXISTS:
+                raise
+            # someone already started one; a message's thread shares its id
+            return await self.bot.fetch_channel(message.id)
 
     async def handle_note(self, interaction: discord.Interaction, note_id: int, action: str):
         row = await self.db.run(store.retire_note, note_id, interaction.user.display_name)
