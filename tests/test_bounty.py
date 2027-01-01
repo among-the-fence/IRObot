@@ -7,7 +7,7 @@ from unittest import mock
 import discord
 
 from services.bounty import cards, store
-from services.bounty.cog import BountyCog, TextModal
+from services.bounty.cog import BountyCog, CloseModal, TextModal
 from util.db import Database
 
 REQUESTER, CLAIMER, OTHER = 1, 2, 3
@@ -97,6 +97,7 @@ class DiscordTests(Base):
         i.response.defer = mock.AsyncMock()
         i.response.edit_message = mock.AsyncMock()
         i.response.send_message = mock.AsyncMock()
+        i.response.send_modal = mock.AsyncMock()
         i.followup.send = mock.AsyncMock()
         i.message.reply = mock.AsyncMock()
         return i
@@ -118,10 +119,32 @@ class DiscordTests(Base):
             await cog.on_ready()
             self.assertEqual(bot.add_view.call_args.kwargs["message_id"], 555)
             await cog.handle_bounty(self.interaction(CLAIMER), 1, "claim")
+            press = self.interaction(CLAIMER)
+            await cog.handle_bounty(press, 1, "complete")
+            modal = press.response.send_modal.call_args.args[0]
+            modal.to_dict()
+            self.assertEqual(self.db.run_sync(store.get, "bounty", 1)["status"], "claimed")
             done = self.interaction(CLAIMER)
-            await cog.handle_bounty(done, 1, "complete")
+            await modal.submit(done, "Wired to the daylight sensor")
+            embed = done.response.edit_message.call_args.kwargs["embed"]
+            self.assertEqual(embed.fields[-1].value, "Wired to the daylight sensor")
+            self.assertIn("> Wired", done.message.reply.call_args.args[0])
             self.assertIsNone(done.response.edit_message.call_args.kwargs["view"])
             done.message.reply.assert_awaited_once()
+        asyncio.run(run())
+
+    def test_no_form_when_not_allowed_and_comment_returned_if_beaten(self):
+        async def run():
+            cog, _ = self.cog(mock.AsyncMock())
+            item = self.bounty()
+            stranger = self.interaction(OTHER)
+            await cog.handle_bounty(stranger, item, "cancel")
+            stranger.response.send_modal.assert_not_awaited()
+            self.act(item, "cancel", REQUESTER)
+            late = self.interaction(REQUESTER)
+            await cog._apply(late, item, "complete", "my note")
+            self.assertIn("my note", late.response.send_message.call_args.args[0])
+            self.assertEqual(self.db.run_sync(store.get, "bounty", item)["resolution"], "")
         asyncio.run(run())
 
     def test_failed_post_leaves_nothing_behind(self):

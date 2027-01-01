@@ -36,6 +36,8 @@ def bounty_embed(row) -> discord.Embed:
     if row["for_id"]:
         embed.add_field(name="For", value=f"<@{row['for_id']}>")
     embed.add_field(name="Status", value=state, inline=False)
+    if closed and row["resolution"]:
+        embed.add_field(name="Resolution" if status == "done" else "Reason", value=row["resolution"], inline=False)
     embed.set_footer(text=f"Bounty #{row['id']}")
     return embed
 

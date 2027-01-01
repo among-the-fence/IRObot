@@ -44,6 +44,9 @@ MIGRATIONS = [
         PRIMARY KEY (guild_id, kind)
     );
     """,
+    """
+    ALTER TABLE bounties ADD COLUMN resolution TEXT NOT NULL DEFAULT '';  -- closer's comment
+    """,
 ]
 
 _TABLES = {"bounty": "bounties", "note": "notes"}
@@ -92,44 +95,45 @@ def delete(conn, kind: str, item_id: int) -> None:
     conn.execute(f"DELETE FROM {_TABLES[kind]} WHERE id = ?", (item_id,))
 
 
-def act(conn, bounty_id: int, action: str, user_id: int, is_manager: bool = False):
-    """Apply a button press. Returns (bounty, None), or (bounty, why it was refused). Each change is
-    a single conditional UPDATE, so of two simultaneous presses only one can win."""
-    row = get(conn, "bounty", bounty_id)
+def refusal_for(row, action: str, user_id: int, is_manager: bool = False) -> Optional[str]:
+    """Why this user can't apply this action to the bounty as it stands, or None if they can."""
     if row is None:
-        return None, "That bounty no longer exists."
+        return "That bounty no longer exists."
     if row["status"] in ("done", "cancelled"):
-        return row, "That bounty is already closed."
-    requester, claimer = row["requester_id"], row["claimer_id"]
+        return "That bounty is already closed."
+    involved = user_id in (row["claimer_id"], row["requester_id"])
     if action == "claim":
-        changed = conn.execute(
-            "UPDATE bounties SET status = 'claimed', claimer_id = ? WHERE id = ? AND status = 'open'",
-            (user_id, bounty_id)).rowcount
-        refusal = "Someone already picked that one up."
+        return None if row["status"] == "open" else "Someone already picked that one up."
+    if action == "release":
+        if not involved and not is_manager:
+            return "Only the person who picked it up or who asked for it can release it."
+        return None if row["status"] == "claimed" else "Nobody has picked that one up."
+    if action == "complete":
+        return None if involved else (
+            "Only the person who picked it up or who asked for it can complete it. Claim it first.")
+    if action == "cancel":
+        if user_id != row["requester_id"] and not is_manager:
+            return "Only the person who asked for it can cancel it."
+        return None
+    raise ValueError(action)
+
+
+def act(conn, bounty_id: int, action: str, user_id: int, is_manager: bool = False, resolution: str = ""):
+    """Apply a button press. Returns (bounty, None), or (bounty, why it was refused). The write lock
+    is taken before reading, so of two simultaneous presses only one can win."""
+    conn.execute("BEGIN IMMEDIATE")
+    row = get(conn, "bounty", bounty_id)
+    refusal = refusal_for(row, action, user_id, is_manager)
+    if refusal:
+        return row, refusal
+    if action == "claim":
+        conn.execute("UPDATE bounties SET status = 'claimed', claimer_id = ? WHERE id = ?", (user_id, bounty_id))
     elif action == "release":
-        if user_id not in (claimer, requester) and not is_manager:
-            return row, "Only the person who picked it up or who asked for it can release it."
-        changed = conn.execute(
-            "UPDATE bounties SET status = 'open', claimer_id = NULL WHERE id = ? AND status = 'claimed'",
-            (bounty_id,)).rowcount
-        refusal = "Nobody has picked that one up."
-    elif action == "complete":
-        if user_id not in (claimer, requester):
-            return row, "Only the person who picked it up or who asked for it can complete it. Claim it first."
-        changed = conn.execute(
-            "UPDATE bounties SET status = 'done', closer_id = ? WHERE id = ? AND status IN ('open', 'claimed')",
-            (user_id, bounty_id)).rowcount
-        refusal = "That bounty is already closed."
-    elif action == "cancel":
-        if user_id != requester and not is_manager:
-            return row, "Only the person who asked for it can cancel it."
-        changed = conn.execute(
-            "UPDATE bounties SET status = 'cancelled', closer_id = ? WHERE id = ? AND status IN ('open', 'claimed')",
-            (user_id, bounty_id)).rowcount
-        refusal = "That bounty is already closed."
+        conn.execute("UPDATE bounties SET status = 'open', claimer_id = NULL WHERE id = ?", (bounty_id,))
     else:
-        raise ValueError(action)
-    return get(conn, "bounty", bounty_id), None if changed else refusal
+        conn.execute("UPDATE bounties SET status = ?, closer_id = ?, resolution = ? WHERE id = ?",
+                     ("done" if action == "complete" else "cancelled", user_id, resolution, bounty_id))
+    return get(conn, "bounty", bounty_id), None
 
 
 def retire_note(conn, note_id: int, by_name: str):

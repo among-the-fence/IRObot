@@ -29,6 +29,22 @@ class TextModal(discord.ui.DesignerModal):
         await self.submit(interaction, (self.heading_in.value or "").strip(), (self.body_in.value or "").strip())
 
 
+class CloseModal(discord.ui.DesignerModal):
+    """Optional closing comment. Dismissing the form leaves the bounty as it was."""
+
+    def __init__(self, submit, *, action: str):
+        done = action == "complete"
+        self.comment_in = discord.ui.InputText(
+            style=discord.InputTextStyle.long, required=False, max_length=500,
+            placeholder="What did you do? Anything to watch out for?" if done else "Why is it being cancelled?")
+        super().__init__(discord.ui.Label("Resolution note" if done else "Reason", self.comment_in),
+                         title="Complete bounty" if done else "Cancel bounty")
+        self.submit = submit
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.submit(interaction, (self.comment_in.value or "").strip())
+
+
 class BountyCog(discord.Cog):
     bounty = discord.SlashCommandGroup("bounty", "Ask for jobs to be done, and pick them up")
     board = discord.SlashCommandGroup(
@@ -141,19 +157,43 @@ class BountyCog(discord.Cog):
             lines.append(f"{name}: " + (f"<#{channel_id}>" if channel_id else "wherever the command is used"))
         await ctx.respond("\n".join(lines), ephemeral=True)
 
+    @staticmethod
+    def _is_manager(user) -> bool:
+        perms = getattr(user, "guild_permissions", None)
+        return bool(perms and perms.manage_guild)
+
     async def handle_bounty(self, interaction: discord.Interaction, bounty_id: int, action: str):
-        perms = getattr(interaction.user, "guild_permissions", None)
-        row, refusal = await self.db.run(
-            store.act, bounty_id, action, interaction.user.id, bool(perms and perms.manage_guild))
+        if action not in ("complete", "cancel"):
+            await self._apply(interaction, bounty_id, action)
+            return
+        # Refuse before showing the form, so nobody types a comment that will be thrown away.
+        row = await self.db.run(store.get, "bounty", bounty_id)
+        refusal = store.refusal_for(row, action, interaction.user.id, self._is_manager(interaction.user))
         if refusal:
             await interaction.response.send_message(refusal, ephemeral=True)
             return
+
+        async def submit(modal_interaction, comment):
+            await self._apply(modal_interaction, bounty_id, action, comment)
+
+        await interaction.response.send_modal(CloseModal(submit, action=action))
+
+    async def _apply(self, interaction: discord.Interaction, bounty_id: int, action: str, comment: str = ""):
+        row, refusal = await self.db.run(
+            store.act, bounty_id, action, interaction.user.id, self._is_manager(interaction.user), comment)
+        if refusal:
+            # it may have changed while the form was open, so hand the comment back
+            text = f"{refusal}\nYour comment:\n{comment}" if comment else refusal
+            await interaction.response.send_message(text, ephemeral=True)
+            return
         await interaction.response.edit_message(embed=cards.bounty_embed(row), view=self._view("bounty", row))
         if action == "complete" and interaction.user.id != row["requester_id"]:
+            text = f"✅ <@{row['requester_id']}>, <@{interaction.user.id}> completed your bounty #{row['id']}."
+            if comment:
+                text += "\n" + "\n".join(f"> {line}" for line in comment.splitlines())
             try:
                 await interaction.message.reply(
-                    f"✅ <@{row['requester_id']}>, <@{interaction.user.id}> completed your bounty #{row['id']}.",
-                    allowed_mentions=discord.AllowedMentions(
+                    text[:2000], allowed_mentions=discord.AllowedMentions(
                         everyone=False, roles=False, users=[discord.Object(row["requester_id"])]))
             except discord.HTTPException as err:
                 log.warning("Could not announce bounty %s: %s", bounty_id, err)
