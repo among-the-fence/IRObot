@@ -25,6 +25,7 @@ from services.bapbap.BapbapPoll import BapbapPoll
 from services.wiggle.HeroList import Hero, HeroList
 from services.wiggle.Pick import Pick
 from services.wiggle.WigglePoll import WigglePoll
+from services.bounty.cog import BountyCog
 from services.events.cog import EventsCog
 from util.db import Database
 from util.utils import send_in_chunks
@@ -903,7 +904,9 @@ async def roll_dice(interaction: discord.Interaction, notation: str):
 
     await interaction.response.send_message(embed=embed)
 
-bot.add_cog(EventsCog(bot, Database()))
+db = Database()
+bot.add_cog(EventsCog(bot, db))
+bot.add_cog(BountyCog(bot, db))
 
 if __name__ == "__main__":
     bot.run(os.getenv('TOKEN'))
