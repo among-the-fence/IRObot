@@ -100,6 +100,7 @@ class DiscordTests(Base):
         i.response.send_modal = mock.AsyncMock()
         i.followup.send = mock.AsyncMock()
         i.message.reply = mock.AsyncMock()
+        i.message.create_thread = mock.AsyncMock()
         return i
 
     def cog(self, send):
@@ -128,9 +129,10 @@ class DiscordTests(Base):
             await modal.submit(done, "Wired to the daylight sensor")
             embed = done.response.edit_message.call_args.kwargs["embed"]
             self.assertEqual(embed.fields[-1].value, "Wired to the daylight sensor")
-            self.assertIn("> Wired", done.message.reply.call_args.args[0])
+            thread = done.message.create_thread.return_value
+            self.assertIn("> Wired", thread.send.call_args.args[0])
+            done.message.reply.assert_not_awaited()
             self.assertIsNone(done.response.edit_message.call_args.kwargs["view"])
-            done.message.reply.assert_awaited_once()
         asyncio.run(run())
 
     def test_no_form_when_not_allowed_and_comment_returned_if_beaten(self):
@@ -145,6 +147,29 @@ class DiscordTests(Base):
             await cog._apply(late, item, "complete", "my note")
             self.assertIn("my note", late.response.send_message.call_args.args[0])
             self.assertEqual(self.db.run_sync(store.get, "bounty", item)["resolution"], "")
+        asyncio.run(run())
+
+    def test_thread_fallbacks_and_silent_close(self):
+        def error(code):
+            return discord.HTTPException(mock.MagicMock(status=400, reason="x"), {"code": code, "message": "no"})
+
+        async def run():
+            cog, bot = self.cog(mock.AsyncMock())
+            quiet = self.interaction(REQUESTER)
+            await cog._apply(quiet, self.bounty(), "cancel")
+            quiet.message.create_thread.assert_not_awaited()
+
+            denied = self.interaction(REQUESTER)
+            denied.message.create_thread.side_effect = error(50013)
+            await cog._apply(denied, self.bounty(), "cancel", "not needed")
+            denied.message.reply.assert_awaited_once()
+
+            existing = self.interaction(REQUESTER)
+            existing.message.create_thread.side_effect = error(160004)
+            bot.fetch_channel = mock.AsyncMock()
+            await cog._apply(existing, self.bounty(), "complete", "done")
+            bot.fetch_channel.return_value.send.assert_awaited_once()
+            existing.message.reply.assert_not_awaited()
         asyncio.run(run())
 
     def test_failed_post_leaves_nothing_behind(self):
